@@ -34,6 +34,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 
 using namespace mealkit;
 
@@ -78,6 +79,32 @@ TEST_CASE(live, live_server) {
     TEST_CHECK(!server.listening("stats"));
     server.publish("stats", "{}"); // fine without listeners. Goes into hello's topic list
     TEST_CHECK(server.handle("GET", "/tok/api/hello", "", "").body.find("\"topics\":[\"stats\"]") != std::string::npos);
+
+    // A tool's unsaved texts (POST assets/preview): the server knows whose they are, an owner shows them
+    std::map<std::string, std::string> shown;
+    bool used = true;
+    server.addPreview({".ui", [&](const std::string& file, const std::string* text, std::string& error) {
+        if (!used) return error = "not playing", 503;
+        if (text && *text == "bad") return error = "line 1: bad", 400;
+        if (text) shown[file] = *text;
+        else shown.erase(file);
+        return 200;
+    }});
+    const auto preview = [&](const std::string& query, const std::string& text) { return server.handle("POST", "/tok/assets/preview?" + query, "", text); };
+    TEST_CHECK(preview("path=ui%2Fa.ui&session=one", "text").status == 200 && shown["ui/a.ui"] == "text");
+    TEST_CHECK(preview("path=ui%2Fa.ui&session=one", "bad").status == 400 && shown["ui/a.ui"] == "text");
+    TEST_CHECK(preview("path=ui%2Fa.ui&session=one&keep=1", "").status == 200);
+    r = preview("path=ui%2Fa.ui&session=two&keep=1", "");
+    TEST_CHECK(r.status == 409 && r.body.find("\"taken\":true") != std::string::npos);
+    TEST_CHECK(preview("path=ui%2Fa.ui&session=two", "").status == 200 && shown.size() == 1); // only its own can be taken back
+    TEST_CHECK(server.handle("GET", "/tok/assets/previews", "", "").body == "{\"extensions\":[\".ui\"],\"previews\":[{\"path\":\"ui/a.ui\",\"session\":\"one\",\"seconds\":5.0}]}");
+    TEST_CHECK(preview("path=ui%2Fa.ui&session=one", "").status == 200 && shown.empty());
+    r = preview("path=ui%2Fa.ui&session=one&keep=1", "");
+    TEST_CHECK(r.status == 409 && r.body.find("taken") == std::string::npos);
+    TEST_CHECK(preview("path=a.wav&session=one", "x").status == 415 && preview("path=..%2Fa.ui&session=one", "x").status == 400 && preview("path=a.ui", "x").status == 400);
+    used = false;
+    TEST_CHECK(preview("path=ui%2Fa.ui&session=one", "text").status == 503);
+    TEST_CHECK(live::formValue("a=1&ab=%zz+%41%4&b", "ab") == "%zz A%4" && live::formValue("a=1&b", "b").empty());
 
     const std::string path = server.infoPath();
     server.stop();

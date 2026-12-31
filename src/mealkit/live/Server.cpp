@@ -1,5 +1,6 @@
 #include "mealkit/live/Server.h"
 
+#include "mealkit/core/Clock.h"
 #include "mealkit/core/Log.h"
 #include "mealkit/core/Version.h"
 #include "mealkit/platform/Paths.h"
@@ -33,6 +34,9 @@ const char* reasonOf(int status) {
     case 204: return "No Content";
     case 403: return "Forbidden";
     case 404: return "Not Found";
+    case 409: return "Conflict";
+    case 415: return "Unsupported Media Type";
+    case 503: return "Service Unavailable";
     default: return "Bad Request";
     }
 }
@@ -68,6 +72,25 @@ std::vector<std::string> topicsOf(const std::string& query) {
 
 std::string jsonString(const std::string& s) { return mkcontract::jsonString(s); }
 std::string jsonList(const std::vector<std::string>& items) { return mkcontract::jsonList(items); }
+
+std::string formValue(const std::string& form, const std::string& key) {
+    const auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+    for (size_t pos = 0; pos <= form.size();) {
+        const size_t end = std::min(form.find('&', pos), form.size());
+        const std::string part = form.substr(pos, end - pos);
+        pos = end + 1;
+        if (part.size() <= key.size() || part[key.size()] != '=' || !startsWith(part, key)) continue;
+        std::string out;
+        for (size_t i = key.size() + 1; i < part.size(); ++i) {
+            if (part[i] == '%' && i + 2 < part.size() && digit(part[i + 1]) >= 0 && digit(part[i + 2]) >= 0) {
+                out += static_cast<char>(digit(part[i + 1]) * 16 + digit(part[i + 2]));
+                i += 2;
+            } else out += part[i] == '+' ? ' ' : part[i];
+        }
+        return out;
+    }
+    return {};
+}
 
 Server::~Server() { stop(); }
 
@@ -142,6 +165,88 @@ void Server::addService(Service service) {
     m_services.push_back(std::move(service));
 }
 
+const PreviewOwner* Server::previewOwner(const std::string& path) const {
+    for (const PreviewOwner& o : m_previewOwners)
+        if (path.size() > o.extension.size() && path.compare(path.size() - o.extension.size(), o.extension.size(), o.extension) == 0) return &o;
+    return nullptr;
+}
+
+void Server::addPreview(PreviewOwner owner) {
+    std::erase_if(m_previewOwners, [&](const PreviewOwner& o) { return o.extension == owner.extension; });
+    m_previewOwners.push_back(std::move(owner));
+    Service s;
+    s.name = "assets";
+    s.handle = [this](const Request& req) { return handlePreview(req); };
+    addService(std::move(s));
+}
+
+Response Server::handlePreview(const Request& req) {
+    Response r;
+    if (req.method == "GET" && req.path == "previews") {
+        std::vector<std::string> extensions;
+        for (const PreviewOwner& o : m_previewOwners) extensions.push_back(o.extension);
+        r.body = "{\"extensions\":" + jsonList(extensions) + ",\"previews\":[";
+        for (const PreviewText& p : m_previews) {
+            char left[32];
+            std::snprintf(left, sizeof(left), "%.1f", std::max(p.left, 0.0));
+            r.body += (&p == m_previews.data() ? "" : ",") + ("{\"path\":" + jsonString(p.path)) + ",\"session\":" + jsonString(p.session) + ",\"seconds\":" + left + "}";
+        }
+        r.body += "]}";
+        return r;
+    }
+    if (req.method != "POST" || req.path != "preview") return error(404, "not found");
+    const auto fail = [&r](int status, const std::string& why, bool taken = false) {
+        r.status = status;
+        r.body = std::string("{\"ok\":false,") + (taken ? "\"taken\":true," : "") + "\"error\":" + jsonString(why) + "}";
+        return r;
+    };
+    const std::string path = formValue(req.query, "path"), session = formValue(req.query, "session");
+    if (path.empty() || session.empty()) return fail(400, "path and session are needed");
+    if (path.front() == '/' || path.find("..") != std::string::npos || path.find_first_of("\\:") != std::string::npos) return fail(400, "path is a file under assets");
+    const PreviewOwner* owner = previewOwner(path);
+    if (!owner) return fail(415, "this engine can't show unsaved edits of " + path);
+    r.body = "{\"ok\":true}";
+    const auto at = std::find_if(m_previews.begin(), m_previews.end(), [&](const PreviewText& p) { return p.path == path; });
+    std::string why;
+    if (formValue(req.query, "keep") == "1") {
+        if (at == m_previews.end()) return fail(409, "nothing is shown");
+        if (at->session != session) return fail(409, "another tool shows its text", true);
+        const int status = owner->show(path, &at->text, why);
+        if (status != 200) { // the screens it was for are gone
+            m_previews.erase(at);
+            return fail(status, why);
+        }
+        at->left = kPreviewSeconds;
+        return r;
+    }
+    if (req.body.empty()) {
+        if (at != m_previews.end() && at->session == session) {
+            owner->show(path, nullptr, why);
+            m_previews.erase(at);
+        }
+        return r;
+    }
+    const int status = owner->show(path, &req.body, why);
+    if (status != 200) {
+        if (at != m_previews.end() && at->session == session) at->left = kPreviewSeconds; // a refused text is a sign of life too
+        return fail(status, why);
+    }
+    if (at != m_previews.end()) *at = {path, session, req.body, kPreviewSeconds};
+    else m_previews.push_back({path, session, req.body, kPreviewSeconds});
+    return r;
+}
+
+void Server::updatePreviews() {
+    const f64 now = nowSeconds(), step = std::min(now - m_previewTime, 0.25); // a loading screen doesn't end them
+    m_previewTime = now;
+    std::erase_if(m_previews, [&](PreviewText& p) {
+        if ((p.left -= step) > 0.0) return false;
+        std::string why;
+        if (const PreviewOwner* owner = previewOwner(p.path)) owner->show(p.path, nullptr, why);
+        return true;
+    });
+}
+
 bool Server::listening(const char* topic) const {
     for (const Connection& c : m_connections)
         if (c.streaming && std::find(c.topics.begin(), c.topics.end(), topic) != c.topics.end()) return true;
@@ -211,6 +316,7 @@ Response Server::handle(const std::string& method, const std::string& fullPath, 
 
 void Server::update() {
     if (!running()) return;
+    updatePreviews();
     for (int i = 0; i < 8; ++i) {
         Connection c;
         if (!m_listener.accept(c.stream)) break;

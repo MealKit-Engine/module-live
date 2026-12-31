@@ -14,6 +14,7 @@
 //   connection info   <project>/build/live/<kind>-<pid>.json  {"protocol","kind","pid","port","token","project","engine","url"}
 //   GET  /<token>/api/hello                  this server: contract version, kind, project, engine version, services/topics list
 //   GET  /<token>/api/events?topics=a,b      status stream (Server-Sent Events: "event: <topic>" + "data: <JSON>")
+//   POST /<token>/assets/preview?path=...    a tool's unsaved text of a file, shown instead of the file (addPreview)
 //   *    /<token>/<service>/...              features added with addService (the editor's Penpot import is penpot/)
 // Security: opened only on 127.0.0.1 with a random per-run token in the path (only in the connection info file). Browser Origins are
 // accepted only from this server itself and origins a service allows (so web pages can't call the local server).
@@ -45,6 +46,16 @@ struct Service {
     std::function<Response(const Request&)> handle;
 };
 
+// Who shows the unsaved text of a tool instead of a file (POST assets/preview, MealKit-Contract docs/CONTRACT.md "Assets service").
+// The server knows who shows what and for how long; an owner only shows a text or goes back to the file.
+struct PreviewOwner {
+    std::string extension; // ".ui"
+    // text null: back to the file. Otherwise 200, or 400 (what was shown stays) or 503 (nobody uses such files now) with the reason in error.
+    // It is also called again with the text it shows already, about every 1.5 s
+    std::function<int(const std::string& path, const std::string* text, std::string& error)> show;
+};
+inline constexpr f64 kPreviewSeconds = 5.0; // after the last request of the tool
+
 struct ServerConfig {
     std::string kind;       // "editor", "game"
     std::string projectDir; // project folder to write the connection info file to (not written if empty)
@@ -70,6 +81,7 @@ public:
     const std::string& infoPath() const { return m_infoPath; }
 
     void addService(Service service);
+    void addPreview(PreviewOwner owner); // replaces the one of the same extension
     void addTopic(const char* topic); // topic this server sends (topics in hello, visible even with no listeners)
     // Status stream: sends to connections listening to that topic. If building the JSON is expensive, check listening() first
     void publish(const char* topic, const std::string& json);
@@ -91,6 +103,13 @@ private:
         std::vector<std::string> topics;
         u32 idleFrames = 0;
     };
+    struct PreviewText {
+        std::string path, session, text;
+        f64 left = 0.0; // seconds
+    };
+    Response handlePreview(const Request& req);
+    void updatePreviews();
+    const PreviewOwner* previewOwner(const std::string& path) const;
     bool originAllowed(const std::string& origin, const Service* service) const;
     void writeInfo();
 
@@ -99,11 +118,16 @@ private:
     net::TcpListener m_listener;
     std::vector<Connection> m_connections;
     std::vector<Service> m_services;
+    std::vector<PreviewOwner> m_previewOwners;
+    std::vector<PreviewText> m_previews;
+    f64 m_previewTime = 0.0; // of the last update
     std::vector<std::string> m_topics; // topics from addTopic/publish (hello)
 };
 
 // Small JSON helpers (building responses; mkcontract's, as engine functions so mealkit.dll exports them)
 std::string jsonString(const std::string& s);
 std::string jsonList(const std::vector<std::string>& items);
+// The value of key in "a=b&c=d" with %XX and + decoded; empty without it
+std::string formValue(const std::string& form, const std::string& key);
 
 } // namespace mealkit::live
